@@ -1,0 +1,11 @@
+{
+  "id": "/",
+  "name": "Stream Deck · Mac 컨트롤 대시보드",
+  "short_name": "Stream Deck",
+  "lang": "ko",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0c1020",
+  "theme_color": "#0c1020"
+}

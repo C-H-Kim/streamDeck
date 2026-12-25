@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { test } from "node:test";
+import { createDeckServer } from "../dist/server/http.js";
+import { createMac } from "../dist/server/mac.js";
+
+const origin = "http://127.0.0.1:4180";
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD5sAAAAASUVORK5CYII=", "base64");
+
+function request(server, pathname, { payload, cookie, host = "127.0.0.1:4180", from = origin } = {}) {
+  return new Promise(resolve => {
+    const req = Object.assign(Readable.from(payload === undefined ? [] : [Buffer.from(JSON.stringify(payload))]), {
+      method: payload === undefined ? "GET" : "POST", url: pathname,
+      headers: { host, origin: from, cookie, "content-type": "application/json" },
+    });
+    const headers = new Map();
+    const res = {
+      setHeader(key, value) { headers.set(key.toLowerCase(), value); },
+      writeHead(status, values) {
+        this.statusCode = status;
+        for (const [key, value] of Object.entries(values)) this.setHeader(key, value);
+      },
+      end(content) {
+        const text = content.toString();
+        const type = headers.get("content-type");
+        const data = type.includes("application/json") ? JSON.parse(text) : type === "image/png" ? content : text;
+        resolve({ status: this.statusCode, headers, data });
+      },
+    };
+    server.emit("request", req, res);
+  });
+}
+
+async function fixture(t, macOverrides = {}) {
+  const home = await mkdtemp(join(tmpdir(), "stream-deck-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dataFile = join(home, "data", "deck.json");
+  const pairingCode = "12345678";
+  const opened = [];
+  const cat = { id: "starter", name: "바로가기", entries: [
+    { id: "safari", name: "Safari", action: { kind: "app", target: "/Applications/Safari.app" } },
+  ] };
+  const mac = {
+    seed: async () => ({ version: 1, revision: 0, categories: [cat] }),
+    choices: async () => ({ choices: [] }),
+    resolve: async action => action,
+    run: async action => { opened.push(action); return "동작 요청을 처리했습니다."; },
+    ...macOverrides,
+  };
+  async function start() {
+    const server = await createDeckServer({ mac, dataFile, pairingCode });
+    server.address = () => ({ port: 4180, address: "127.0.0.1", family: "IPv4" });
+    return server;
+  }
+  const server = await start();
+  async function pair(target = server) {
+    const result = await request(target, "/api/pair", { payload: { code: pairingCode } });
+    assert.equal(result.status, 200);
+    assert.match(result.headers.get("set-cookie"), /HttpOnly; SameSite=Strict/);
+    return result.headers.get("set-cookie").split(";")[0];
+  }
+  return { server, dataFile, home, pair, opened, start };
+}
+
+test("the web entry point serves and Mac actions require pairing and the dashboard origin", async t => {
+  const { server, pair, opened } = await fixture(t);
+  const html = await request(server, "/");
+  assert.equal(html.status, 200);
+  assert.match(html.data, /id="tiles"/);
+  assert.match(html.data, /<meta name="apple-mobile-web-app-capable" content="yes">/);
+  assert.match(html.data, /<link rel="manifest" href="\/manifest\.webmanifest">/);
+  const manifest = await request(server, "/manifest.webmanifest");
+  assert.equal(manifest.status, 200);
+  assert.match(manifest.headers.get("content-type"), /^application\/manifest\+json/);
+  const { display, start_url, scope } = JSON.parse(manifest.data);
+  assert.deepEqual({ display, start_url, scope }, { display: "standalone", start_url: "/", scope: "/" });
+  assert.equal((await request(server, "/client.js")).status, 200);
+  assert.equal((await request(server, "/deck.js")).status, 200);
+  assert.equal((await request(server, "/api/deck")).status, 401);
+  assert.equal((await request(server, "/api/pair", { payload: { code: "00000000" } })).status, 401);
+  const payload = { categoryId: "starter", entryId: "safari", action: { kind: "system", target: "lock-screen" } };
+  assert.equal((await request(server, "/api/run", { payload })).status, 401);
+  const cookie = await pair();
+  assert.equal((await request(server, "/api/run", { payload, cookie, from: "https://another.local" })).status, 403);
+  assert.equal((await request(server, "/api/deck", { cookie, host: "another.local:4180" })).status, 403);
+  assert.deepEqual(opened, []);
+  assert.equal((await request(server, "/api/run", { payload, cookie })).status, 200);
+  assert.deepEqual(opened, [{ kind: "app", target: "/Applications/Safari.app" }]);
+});
+
+test("concurrent saves reject stale revisions and a new server reloads the edited deck", async t => {
+  const { server, dataFile, pair, start } = await fixture(t);
+  const cookie = await pair();
+  const change = (revision, next) => request(server, "/api/deck", { cookie, payload: { revision, change: next } });
+  const saves = await Promise.all([
+    change(0, { type: "addCategory", name: "업무" }),
+    change(0, { type: "addCategory", name: "미디어" }),
+  ]);
+  assert.deepEqual(saves.map(result => result.status).sort(), [200, 409]);
+  const added = saves.find(result => result.status === 200).data.categories.at(-1);
+  const add = name => ({ type: "addEntry", categoryId: added.id, name, action: { kind: "folder", target: "/Documents" } });
+  const first = await change(1, add("문서"));
+  const second = await change(2, add("다운로드"));
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  const [documents, downloads] = second.data.categories[1].entries;
+  const ordered = await change(3, { type: "edit", order: [
+    { id: added.id, entries: [downloads.id, documents.id] },
+    { id: "starter", entries: ["safari"] },
+  ] });
+  assert.deepEqual(ordered.data.categories[0].entries.map(entry => entry.name), ["다운로드", "문서"]);
+  const edited = await change(4, { type: "edit", order: [{ id: added.id, entries: [documents.id] }] });
+  assert.equal(edited.status, 200);
+  assert.deepEqual(edited.data.categories.map(category => category.name), [added.name]);
+  assert.deepEqual(edited.data.categories[0].entries.map(entry => entry.name), ["문서"]);
+  const restarted = await start();
+  assert.notEqual(await pair(restarted), cookie);
+  const restartedCookie = await pair(restarted);
+  const saved = await request(restarted, "/api/deck", { cookie: restartedCookie });
+  assert.deepEqual(saved.data, edited.data);
+  assert.deepEqual(JSON.parse(await readFile(dataFile, "utf8")), edited.data);
+});
+
+test("an unreadable settings file is preserved for recovery", async t => {
+  const { dataFile, home, start } = await fixture(t);
+  await mkdir(join(home, "data"), { recursive: true });
+  await writeFile(dataFile, "{ broken");
+  await assert.rejects(start(), /기존 파일을 보존했습니다/);
+  assert.equal(await readFile(dataFile, "utf8"), "{ broken");
+});
+
+test("icon requests require pairing and return a PNG for a validated kind", async t => {
+  const resolutions = [];
+  const { server, pair } = await fixture(t, {
+    icon: async (kind, target) => { resolutions.push([kind, target]); return png; },
+  });
+  const path = "/api/icon?" + new URLSearchParams({ kind: "app", target: "/Applications/Visual Studio Code.app" });
+  assert.equal((await request(server, path)).status, 401);
+  const cookie = await pair();
+  assert.equal((await request(server, "/api/icon?kind=system&target=lock-screen", { cookie })).status, 400);
+  const image = await request(server, path, { cookie });
+  assert.equal(image.status, 200);
+  assert.deepEqual(image.data, png);
+  assert.deepEqual(resolutions, [["app", "/Applications/Visual Studio Code.app"]]);
+});
+
+test("macOS dispatch passes a folder as one argument and accepts only known system actions", async t => {
+  const home = await mkdtemp(join(tmpdir(), "stream-deck-mac-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const folder = join(home, "폴더 with spaces");
+  await mkdir(folder);
+  const appRoot = join(home, "Applications");
+  const appBundle = join(folder, "Linked Test.app");
+  await mkdir(appRoot);
+  await mkdir(join(appBundle, "Contents"), { recursive: true });
+  await writeFile(join(appBundle, "Contents", "Info.plist"), "bundle fixture");
+  const link = join(appRoot, "Linked Test.app");
+  await symlink(appBundle, link);
+  const calls = [];
+  const mac = createMac(home, async (file, args) => {
+    calls.push([file, args]);
+    if (file === "/usr/sbin/screencapture") await writeFile(args.at(-1), "capture fixture");
+    if (args[3] === "icon") return { stdout: png.toString("base64"), stderr: "" };
+    return { stdout: "", stderr: "" };
+  });
+  const listing = await mac.choices("folder");
+  assert.deepEqual(listing.choices.map(choice => choice.name).sort(), ["Applications", "폴더 with spaces"]);
+  await assert.rejects(mac.resolve({ kind: "folder", target: "/Applications" }), /홈 폴더 안/);
+  await assert.rejects(mac.run({ kind: "system", target: "another-command" }), /지원하지 않는 동작/);
+  const chosen = listing.choices.find(choice => choice.name === "폴더 with spaces");
+  await mac.run(chosen.action);
+  assert.deepEqual(calls[0], ["/usr/bin/open", [chosen.action.target]]);
+  const apps = await mac.choices("app");
+  const linkedApp = apps.choices.find(choice => choice.action.target === link);
+  assert.ok(linkedApp);
+  await mac.run(linkedApp.action);
+  assert.deepEqual(calls[1], ["/usr/bin/open", ["-a", link]]);
+  await mac.run({ kind: "system", target: "capture-area" });
+  assert.deepEqual(calls[2][1].slice(0, 3), ["-x", "-i", "-s"]);
+  await mac.run({ kind: "system", target: "lock-screen" });
+  assert.equal(calls[3][0], "/usr/bin/osascript");
+  await assert.rejects(mac.icon("folder", "/Applications"), /홈 폴더 안/);
+  const icons = await Promise.all([mac.icon("app", link), mac.icon("app", link), mac.icon("folder", chosen.action.target)]);
+  assert.deepEqual(icons, [png, png, png]);
+  const requests = calls.slice(4).map(([, args]) => args.slice(3)).sort(([_, a], [__, b]) => a.localeCompare(b));
+  assert.deepEqual(requests, [
+    ["icon", "app", link], ["icon", "folder", chosen.action.target],
+  ]);
+});
+
+test("full capture supplies one output path per active display and reports missing outputs", async t => {
+  const home = await mkdtemp(join(tmpdir(), "stream-deck-displays-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  let screenCount = 2;
+  let missingDisplay = false;
+  let captureArgs = [];
+  const mac = createMac(home, async (file, args) => {
+    if (file === "/usr/bin/osascript") {
+      assert.equal(args[3], "display-count");
+      return { stdout: String(screenCount), stderr: "" };
+    }
+    assert.equal(file, "/usr/sbin/screencapture");
+    captureArgs = args;
+    for (const output of args.slice(1, missingDisplay ? -1 : undefined)) await writeFile(output, png);
+    return { stdout: "", stderr: "" };
+  });
+  const action = { kind: "system", target: "capture-screen" };
+  assert.match(await mac.run(action), /모니터 2대/);
+  assert.equal(captureArgs[0], "-x");
+  assert.equal(captureArgs.length, 3);
+  assert.match(captureArgs[1], /-display-1\.png$/);
+  assert.match(captureArgs[2], /-display-2\.png$/);
+  screenCount = 1;
+  assert.match(await mac.run(action), /모니터 1대/);
+  assert.equal(captureArgs.length, 2);
+  assert.doesNotMatch(captureArgs[1], /-display-/);
+  screenCount = 3;
+  missingDisplay = true;
+  await assert.rejects(mac.run(action), /3대 중 2대/);
+  screenCount = 0;
+  captureArgs = [];
+  await assert.rejects(mac.run(action), /활성 모니터/);
+  assert.deepEqual(captureArgs, []);
+});
