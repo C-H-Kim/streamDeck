@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { userInfo } from "node:os";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir, userInfo } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { LocationFailure, Weather, WeatherRegion } from "../weather.js";
@@ -12,7 +13,7 @@ type Location = ({ status: "ready" } & Coordinates) | { status: LocationFailure 
 type WeatherLocation = Extract<Weather, { status: "weatherUnavailable" }>["location"];
 
 const runFile = promisify(execFile);
-const helper = fileURLToPath(new URL("../native/Stream Deck Location.app/Contents/MacOS/StreamDeckLocation", import.meta.url));
+const helper = fileURLToPath(new URL("../native/Stream Deck Location.app", import.meta.url));
 
 export function readWeatherRegion(value: unknown): WeatherRegion | undefined {
   if (!isObject(value)) return;
@@ -74,9 +75,17 @@ export async function readKmaKey(): Promise<string | undefined> {
   }
 }
 
-async function macLocation(): Promise<Location> {
-  const { stdout } = await runFile(helper, { timeout: 28_000 });
-  const value: unknown = JSON.parse(stdout);
+async function macLocation(prompt: boolean): Promise<Location> {
+  const directory = await mkdtemp(join(tmpdir(), "stream-deck-location-"));
+  const output = join(directory, "result.json");
+  let value: unknown;
+  try {
+    const launch = prompt ? ["-n", "-W"] : ["-n", "-g", "-W"];
+    await runFile("/usr/bin/open", [...launch, "--stdout", output, helper, "--args", prompt ? "--prompt" : "--lookup"], { timeout: 30_000 });
+    value = JSON.parse(await readFile(output, "utf8"));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
   if (isObject(value)) {
     const { status, latitude, longitude } = value;
     if (status === "permission") return { status };
@@ -90,18 +99,22 @@ export function createWeather({
   apiKey, locate = macLocation, fetchWeather = fetch, now = Date.now,
 }: {
   apiKey?: string;
-  locate?: () => Promise<Location>;
+  locate?: (prompt: boolean) => Promise<Location>;
   fetchWeather?: typeof fetch;
   now?: () => number;
 } = {}) {
   const locationCache: Cache<Location> = {};
   let current: (Cache<Weather> & { region: WeatherRegion | null }) | undefined;
   let observation: (Cache<Observation> & { grid: Grid }) | undefined;
+  let firstLocationLookup = true;
 
   async function load(region: WeatherRegion | null): Promise<Weather> {
     if (!apiKey) return { status: "keyRequired", reason: "missing" };
-    const fix = await cached(locationCache, () => locate().catch((): Location => ({ status: "unavailable" })),
-      fix => fix.status === "ready" ? 600_000 : 60_000);
+    const fix = await cached(locationCache, () => {
+      const prompt = firstLocationLookup;
+      firstLocationLookup = false;
+      return locate(prompt).catch((): Location => ({ status: "unavailable" }));
+    }, fix => fix.status === "ready" ? 600_000 : 60_000);
     const macGrid = fix.status === "ready" ? forecastGrid(fix) : undefined;
     if (macGrid) return weatherAt(macGrid, { source: "mac" }, apiKey);
     const reason = fix.status === "ready" ? "unavailable" : fix.status;

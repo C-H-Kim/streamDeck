@@ -101,10 +101,10 @@ function kmaResponse(temperature = 4.8, precipitation = 0) {
 }
 
 test("weather requires a key and pairing before location and shares a cached KMA lookup", async t => {
-  let locationCalls = 0;
+  const prompts = [];
   const queries = [];
-  const locate = async () => {
-    locationCalls++;
+  const locate = async prompt => {
+    prompts.push(prompt);
     return { status: "ready", latitude: 37.563569, longitude: 126.980008 };
   };
   const fetchWeather = async (url, options) => {
@@ -116,7 +116,7 @@ test("weather requires a key and pairing before location and shares a cached KMA
   const { server, pair } = await fixture(t, {}, { weather });
   const path = "/api/weather";
   assert.equal((await request(server, path)).status, 401);
-  assert.equal(locationCalls, 0);
+  assert.deepEqual(prompts, []);
   const cookie = await pair();
   const results = await Promise.all([request(server, path, { cookie }), request(server, path, { cookie })]);
   for (const result of results) {
@@ -124,7 +124,7 @@ test("weather requires a key and pairing before location and shares a cached KMA
     assert.deepEqual(result.data, { status: "ready", location: { source: "mac" }, temperature: 4.8, code: 0 });
   }
   assert.deepEqual((await request(server, path, { cookie })).data, results[0].data);
-  assert.equal(locationCalls, 1);
+  assert.deepEqual(prompts, [true]);
   assert.equal(queries.length, 1);
   const [{ url, options }] = queries;
   assert.equal(url.origin, "https://apis.data.go.kr");
@@ -137,14 +137,14 @@ test("weather requires a key and pairing before location and shares a cached KMA
 
 test("a configured region handles location failures and recovers to the Mac location", async () => {
   let now = 0;
-  let locationCalls = 0;
+  const prompts = [];
   const coordinates = [];
   const weather = createWeather({
     apiKey: "test", now: () => now,
-    locate: async () => {
-      locationCalls++;
-      if (locationCalls === 1) return { status: "permission" };
-      if (locationCalls === 2) throw new Error("Location helper timed out");
+    locate: async prompt => {
+      prompts.push(prompt);
+      if (prompts.length === 1) return { status: "permission" };
+      if (prompts.length === 2) throw new Error("Location helper timed out");
       return { status: "ready", latitude: 37.563569, longitude: 126.980008 };
     },
     fetchWeather: async url => {
@@ -163,7 +163,7 @@ test("a configured region handles location failures and recovers to the Mac loca
   assert.deepEqual(await weather(other), { status: "weatherUnavailable", location: { ...fallbackLocation, reason: "unavailable" } });
   now += 60_000;
   assert.deepEqual(await weather(other), { status: "ready", location: { source: "mac" }, temperature: 3.2, code: 0 });
-  assert.equal(locationCalls, 3);
+  assert.deepEqual(prompts, [true, false, false]);
   assert.deepEqual(coordinates, [["61", "128"], ["65", "128"], ["60", "127"]]);
 });
 

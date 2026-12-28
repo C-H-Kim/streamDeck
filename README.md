@@ -55,7 +55,7 @@ iPad Safari에서 Mac 서버 주소를 연 뒤 **공유 → 홈 화면에 추가
 
 **날씨 → 지역 설정**에서 시·군·구나 읍·면·동 이름을 검색하세요. 행정구역 검색은 Mac에 내려받은 공식 지역 목록을 사용합니다. 설치 명령에 기상청의 새 격자표 파일을 직접 넘겨 갱신할 수도 있습니다. 키체인은 Mac 사용자별로 관리되며, 공개 저장소를 내려받은 각 사용자는 자신의 인증키를 등록합니다. [기상청 동네예보 지점 좌표](https://data.kma.go.kr/community/board/detailBoard.do?bbrdNo=70342&bbrdTypeNo=4&pgmNo=92)
 
-Mac의 현재 위치를 얻으면 해당 예보 격자를 우선 사용하고, 위치를 얻지 못하면 설정한 대체 지역을 사용합니다. 위치 권한이 거부되었거나 위치 서비스가 꺼져 있으면 **시스템 설정 → 개인정보 보호 및 보안 → 위치 서비스**를 열어 **Stream Deck Location**을 확인하세요. 권한 변경 뒤 대시보드 반영까지 최대 약 1분이 걸릴 수 있습니다. [Apple의 Mac 위치 서비스 설정](https://support.apple.com/ko-kr/guide/mac-help/mchl211c911f/mac)
+Mac의 현재 위치를 얻으면 해당 예보 격자를 우선 사용하고, 위치를 얻지 못하면 설정한 대체 지역을 사용합니다. 권한 창이 표시되지 않으면 Mac에서 `npm run location:authorize`를 실행하세요. 이미 거부했거나 위치 서비스가 꺼져 있으면 **시스템 설정 → 개인정보 보호 및 보안 → 위치 서비스**를 열어 **Stream Deck Location**을 확인하세요. 권한 변경 뒤 대시보드 반영까지 최대 약 1분이 걸릴 수 있습니다. [Apple의 Mac 위치 서비스 설정](https://support.apple.com/ko-kr/guide/mac-help/mchl211c911f/mac)
 
 시스템 모니터, 미디어, 포토 프레임 영역에는 연동 예정 상태를 표시합니다.
 
