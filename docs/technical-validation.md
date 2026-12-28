@@ -62,7 +62,7 @@ Mac의 기능을 읽거나 제어할 수 있는지 먼저 확인한다. 로컬 �
 | 검증 환경 | 2026-12-28, macOS 27.2.1 (26B131) arm64, Node.js 24.18.0, Swift 6.4.2, 헤드리스 Chrome 159.0.8154.113. |
 | 검증 방법 | 페어링과 키 미설정 차단, 위치 입력과 기상청 격자 계산, 발표 시각·자정 전환, 인증 오류를 자동화로 확인한다. 대체 지역 검색·저장·변경·삭제, 서버 재시작 후 복원을 확인한다. Mac에서 시스템 위치 권한 창과 허용·거부 결과를 확인하고, 유효한 키로 같은 Wi-Fi의 iPad에서 실황을 비교한다. |
 | 통과 기준 | 날짜·시각이 갱신된다. Mac 위치를 얻을 수 있으면 해당 위치를 사용한다. 위치 조회 실패 시 저장한 대체 지역 또는 미설정 안내를 표시한다. 대체 지역의 이름은 설정 화면에서 확인한다. |
-| 구현 결정 | Mac 위치 도우미를 LaunchServices에서 실행하고, 처음 권한이 필요하면 전면 창에서 요청한다. 지역명은 공식 기상청 좌표표의 국내 행정구역을 Mac에서 검색한다. 선택한 위치와 격자는 로컬 `weather.json`에, 사용자별 인증키는 macOS 키체인에 저장한다. 기상청 실황 정상 응답은 10분간 캐시한다. |
+| 구현 결정 | Mac 위치 도우미를 LaunchServices에서 실행하고, 처음 권한이 필요하면 전면 창에서 요청한다. 지역명은 공식 기상청 좌표표의 국내 행정구역을 Mac에서 검색한다. 선택한 위치와 격자는 로컬 `weather.json`에, 사용자별 인증키는 macOS 키체인에 저장한다. Encoding 키는 URL 생성 전에 한 번 디코딩한다. 기상청 실황은 격자별로 10분간, 일반 조회 실패는 5분간 캐시한다. 호출 한도 응답이 오면 서버가 최소 30분간 추가 호출을 유예한다. |
 
 - 초기 시간·날씨 구현에서 헤드리스 Chrome으로 1080 × 810과 1440 × 900 배치, 자정의 날짜 갱신, 연결 끊김 표시를 확인했다. 실제 Mac 서버의 위치 도우미가 권한 확인 필요 상태를 반환하고 대체 지역의 Open-Meteo 응답을 받는 것도 확인했다.
 - 대체 지역 설정은 `npm run check`와 `npm test` 9개를 통과했다. 페어링과 동일 출처 검사, 검색 결과 없음과 외부 오류, 설정 파일 권한, 저장·교체·삭제, 재시작 후 복원, Mac 위치 우선 조회를 확인했다.
@@ -72,6 +72,9 @@ Mac의 기능을 읽거나 제어할 수 있는지 먼저 확인한다. 로컬 �
 - 수정 후 Mac 실기기에서 전역 위치 서비스가 켜져 있고, LaunchServices로 실행한 `Stream Deck Location` 도우미 창이 표시되는 것을 확인했다. 당시 자동 실행에서는 도우미가 권한 확인 필요 상태를 반환했다.
 - 기상청 전환은 `npm run check`, `npm test` 10개를 통과했다. 좌표·키 노출 없는 응답, KST 자정 전환과 인증 오류, 지역 검색과 설정 보존을 확인했다. `npm run weather:regions`로 공식 지역 3,839개를 내려받아 서울의 행정동과 제주의 읍을 검색했다.
 - 헤드리스 Chrome에서 키 설정 안내, 공식 목록을 사용한 지역 검색, 모의 실황 표시, 저장·삭제를 확인했다. 기상청 실황 API는 인증키 없는 요청에 HTTP 401을 반환했다.
+- Encoding 키와 Decoding 키가 동일한 쿼리로 인코딩되는지 확인했다. `npm test`에서 10분 성공 캐시, 5분 실패 대기, 호출 한도 초과 시 여러 격자에 걸친 30분 대기와 `Retry-After` 처리를 확인했다. 등록된 키로 공개 격자를 조회해 기상청의 실제 실황 응답을 받았다.
+- 2026-12-29 사용자 실기기 확인에서 Mac 현재 위치 기준 날씨와 설정한 대체 지역 기준 날씨가 모두 정상적으로 표시됐다. macOS 최초 위치 권한 요청 창의 표시와 허용·거부 분기, iPad 날씨 설정의 터치와 화면 키보드 동작도 확인했다.
+
 참고 문서 [Core Location 권한](https://developer.apple.com/documentation/corelocation/requesting-authorization-to-use-location-services), [Mac에서 권한을 요청할 때의 동작](https://developer.apple.com/documentation/bundleresources/choosing-the-location-services-authorization-to-request), [기상청 단기예보 조회서비스](https://www.data.go.kr/data/15084084/openapi.do), [기상청 동네예보 지점 좌표](https://data.kma.go.kr/community/board/detailBoard.do?bbrdNo=70342&bbrdTypeNo=4&pgmNo=92).
 
 ## 컨트롤 덱 동작

@@ -101,6 +101,7 @@ function kmaResponse(temperature = 4.8, precipitation = 0) {
 }
 
 test("weather requires a key and pairing before location and shares a cached KMA lookup", async t => {
+  let now = 0;
   const prompts = [];
   const queries = [];
   const locate = async prompt => {
@@ -112,7 +113,7 @@ test("weather requires a key and pairing before location and shares a cached KMA
     return kmaResponse();
   };
   assert.deepEqual(await createWeather({ locate, fetchWeather })(null), { status: "keyRequired", reason: "missing" });
-  const weather = createWeather({ apiKey: "fixture+key=", locate, fetchWeather });
+  const weather = createWeather({ apiKey: "fixture+key=", locate, fetchWeather, now: () => now });
   const { server, pair } = await fixture(t, {}, { weather });
   const path = "/api/weather";
   assert.equal((await request(server, path)).status, 401);
@@ -133,6 +134,12 @@ test("weather requires a key and pairing before location and shares a cached KMA
   assert.equal(url.searchParams.get("ny"), "127");
   assert.equal(url.searchParams.get("serviceKey"), "fixture+key=");
   assert.equal(options.redirect, "error");
+  now = 9 * 60_000;
+  assert.equal((await request(server, path, { cookie })).data.status, "ready");
+  assert.equal(queries.length, 1);
+  now += 60_000;
+  assert.equal((await request(server, path, { cookie })).data.status, "ready");
+  assert.equal(queries.length, 2);
 });
 
 test("a configured region handles location failures and recovers to the Mac location", async () => {
@@ -183,6 +190,53 @@ test("KMA uses the previous available hour at midnight and handles API authentic
   assert.deepEqual(await weather(null), { status: "keyRequired", reason: "invalid" });
   assert.deepEqual(forecastGrid({ latitude: 37.563569, longitude: 126.980008 }), { nx: 60, ny: 127 });
   assert.equal(forecastGrid({ latitude: 40.71, longitude: -74.01 }), undefined);
+});
+
+test("KMA Encoding keys produce the same query as previously saved Decoding keys", async () => {
+  const queries = [];
+  const read = key => fetchObservation({ nx: 60, ny: 127 }, key, 0, async url => {
+    queries.push(url.search);
+    assert.equal(url.searchParams.get("serviceKey"), "fixture+/=");
+    return kmaResponse();
+  });
+  assert.equal((await read("fixture%2B%2F%3D")).status, "ready");
+  assert.equal((await read("fixture+/=")).status, "ready");
+  assert.deepEqual(queries[0], queries[1]);
+  assert.match(queries[0], /[?&]serviceKey=fixture%2B%2F%3D&/);
+  assert.deepEqual(await read("fixture%2"), { status: "invalidKey" });
+  assert.equal(queries.length, 2);
+});
+
+test("KMA retries ordinary failures after five minutes and applies quota cooldown across grids", async () => {
+  let now = 0;
+  let calls = 0;
+  const first = { name: "First City", latitude: 37.5, longitude: 127, nx: 60, ny: 127 };
+  const second = { ...first, name: "Second City", nx: 61 };
+  const weather = createWeather({
+    apiKey: "test", now: () => now, locate: async () => ({ status: "permission" }),
+    fetchWeather: async () => {
+      calls++;
+      if (calls === 1) return new Response(null, { status: 503 });
+      if (calls === 2) return Response.json({ OpenAPI_ServiceResponse: { cmmMsgHeader: { returnReasonCode: "22" } } }, { status: 403 });
+      return kmaResponse();
+    },
+  });
+  assert.equal((await weather(first)).status, "weatherUnavailable");
+  now = 4 * 60_000;
+  assert.equal((await weather(first)).status, "weatherUnavailable");
+  assert.equal(calls, 1);
+  now += 60_000;
+  assert.equal((await weather(first)).status, "weatherUnavailable");
+  assert.equal(calls, 2);
+  now += 29 * 60_000;
+  assert.equal((await weather(second)).status, "weatherUnavailable");
+  assert.equal(calls, 2);
+  now += 60_000;
+  assert.equal((await weather(second)).status, "ready");
+  assert.equal(calls, 3);
+  assert.deepEqual(await fetchObservation(first, "test", now, async () => new Response(null, {
+    status: 429, headers: { "Retry-After": "3600" },
+  })), { status: "throttled", retryAfterMs: 3_600_000 });
 });
 
 test("region settings require pairing, find Korean administrative names, persist privately and clear", async t => {

@@ -3,6 +3,7 @@ import { isObject } from "./errors.js";
 export type Coordinates = { latitude: number; longitude: number };
 export type Grid = { nx: number; ny: number };
 export type Observation = { status: "ready"; temperature: number; code: number | null }
+  | { status: "throttled"; retryAfterMs: number }
   | { status: "invalidKey" } | { status: "unavailable" };
 
 export function isGrid(nx: unknown, ny: unknown): boolean {
@@ -36,25 +37,45 @@ function observationTime(epoch: number) {
 
 const service = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst";
 const keyErrors = new Set(["20", "30", "31", "32"]);
+const quotaErrors = new Set(["22", "23"]);
+
+function throttled(response: Response, now: number): Observation {
+  const header = response.headers.get("retry-after") ?? "";
+  const retryAfterMs = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now;
+  return { status: "throttled", retryAfterMs: Math.max(30 * 60_000, Number.isSafeInteger(retryAfterMs) ? retryAfterMs : 0) };
+}
+
 export async function fetchObservation(grid: Grid, key: string, now: number, send: typeof fetch): Promise<Observation> {
+  let serviceKey: string;
+  try {
+    // Normalize the portal's Encoding key before URLSearchParams performs URL encoding.
+    serviceKey = decodeURIComponent(key.trim());
+  } catch {
+    return { status: "invalidKey" };
+  }
+  if (!serviceKey) return { status: "invalidKey" };
+
   try {
     for (const age of [0, 3_600_000]) {
       const url = new URL(service);
       url.search = new URLSearchParams({
-        serviceKey: key, pageNo: "1", numOfRows: "16", dataType: "JSON",
+        serviceKey, pageNo: "1", numOfRows: "16", dataType: "JSON",
         ...observationTime(now - age), nx: String(grid.nx), ny: String(grid.ny),
       }).toString();
       const response = await send(url, { redirect: "error", signal: AbortSignal.timeout(6000) });
-      if ([401, 403].includes(response.status)) return { status: "invalidKey" };
-      if (!response.ok) break;
+      if (response.status === 429) return throttled(response, now);
       const body = await response.text();
-      // The gateway may return an XML authentication error even for JSON requests.
+      // Gateway errors can arrive as XML or under a separate JSON envelope.
       const xmlCode = body.match(/<returnReasonCode>\s*(\d+)\s*<\/returnReasonCode>/)?.[1];
-      if (xmlCode) return { status: keyErrors.has(xmlCode) ? "invalidKey" : "unavailable" };
-      const value: unknown = JSON.parse(body);
+      let value: unknown;
+      try { value = JSON.parse(body); } catch { /* A gateway can also send a non-JSON error. */ }
       const envelope = isObject(value) && isObject(value.response) ? value.response : undefined;
-      const resultCode = envelope && isObject(envelope.header) ? String(envelope.header.resultCode) : "";
-      if (keyErrors.has(resultCode)) return { status: "invalidKey" };
+      const gateway = isObject(value) && isObject(value.OpenAPI_ServiceResponse) ? value.OpenAPI_ServiceResponse : undefined;
+      const resultCode = xmlCode ?? (gateway && isObject(gateway.cmmMsgHeader) ? String(gateway.cmmMsgHeader.returnReasonCode)
+        : envelope && isObject(envelope.header) ? String(envelope.header.resultCode) : "");
+      if (quotaErrors.has(resultCode)) return throttled(response, now);
+      if (keyErrors.has(resultCode) || response.status === 401 || response.status === 403) return { status: "invalidKey" };
+      if (!response.ok) break;
       if (resultCode === "03") continue;
       if (resultCode !== "00" || !envelope || !isObject(envelope.body) || !isObject(envelope.body.items)
         || !Array.isArray(envelope.body.items.item)) break;

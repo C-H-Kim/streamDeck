@@ -105,7 +105,8 @@ export function createWeather({
 } = {}) {
   const locationCache: Cache<Location> = {};
   let current: (Cache<Weather> & { region: WeatherRegion | null }) | undefined;
-  let observation: (Cache<Observation> & { grid: Grid }) | undefined;
+  const observations = new Map<string, Cache<Observation>>();
+  let retryNotBefore = 0;
   let firstLocationLookup = true;
 
   async function load(region: WeatherRegion | null): Promise<Weather> {
@@ -125,9 +126,24 @@ export function createWeather({
 
   async function weatherAt(grid: Grid | undefined, location: WeatherLocation, key: string): Promise<Weather> {
     if (!grid) return { status: "weatherUnavailable", location };
-    if (!observation || observation.grid.nx !== grid.nx || observation.grid.ny !== grid.ny) observation = { grid };
-    const result = await cached(observation, () => fetchObservation(grid, key, now(), fetchWeather),
-      value => value.status === "unavailable" ? 60_000 : 600_000);
+    const time = now();
+    const gridKey = `${grid.nx},${grid.ny}`;
+    let observation = observations.get(gridKey);
+    if (time < retryNotBefore && (!observation?.saved || observation.saved.expiresAt <= time)) {
+      return { status: "weatherUnavailable", location };
+    }
+    if (!observation) {
+      for (const [id, entry] of observations) {
+        if (!entry.pending && (!entry.saved || entry.saved.expiresAt <= time)) observations.delete(id);
+      }
+      observation = {};
+      observations.set(gridKey, observation);
+    }
+    const result = await cached(observation, async () => {
+      const result = await fetchObservation(grid, key, now(), fetchWeather);
+      if (result.status === "throttled") retryNotBefore = Math.max(retryNotBefore, now() + result.retryAfterMs);
+      return result;
+    }, value => value.status === "unavailable" ? 5 * 60_000 : value.status === "throttled" ? value.retryAfterMs : 10 * 60_000);
     if (result.status === "ready") return { ...result, location };
     if (result.status === "invalidKey") return { status: "keyRequired", reason: "invalid" };
     return { status: "weatherUnavailable", location };
