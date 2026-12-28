@@ -48,6 +48,8 @@ function field(label: string, input: HTMLInputElement) {
 
 const connection = byId<HTMLButtonElement>("connection");
 const connectionLabel = byId("connection-label");
+const clock = byId<HTMLTimeElement>("clock");
+const clockDate = byId<HTMLTimeElement>("clock-date");
 const deckCount = byId("deck-count");
 const deckNote = byId("deck-note");
 const categories = byId("categories");
@@ -68,6 +70,23 @@ let updating = false;
 let refreshing = false;
 let sheetKind: "pair" | "category" | "picker" | "edit" | undefined;
 let noticeTimer = 0;
+
+const timeFormat = new Intl.DateTimeFormat("ko-KR", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const dateFormat = new Intl.DateTimeFormat("ko-KR", { month: "long", day: "numeric", weekday: "long" });
+
+function updateClock() {
+  const now = new Date();
+  const time = timeFormat.format(now);
+  const date = dateFormat.format(now);
+  if (clock.textContent !== time) clock.textContent = clock.dateTime = time;
+  if (clockDate.textContent !== date) {
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, "0");
+    const day = String(now.getDate()).padStart(2, "0");
+    clockDate.textContent = date;
+    clockDate.dateTime = `${year}-${month}-${day}`;
+  }
+}
 
 function showNotice(text: string, error = false) {
   notice.textContent = text;
@@ -448,4 +467,7 @@ sheet.addEventListener("cancel", event => {
 });
 window.addEventListener("focus", () => { void refresh(); });
 window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 12_000);
+document.addEventListener("visibilitychange", updateClock);
+window.setInterval(updateClock, 1000);
+updateClock();
 void refresh();
