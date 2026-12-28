@@ -4,6 +4,52 @@ import { dirname } from "node:path";
 import { maxCategories, maxEntries, maxNameLength, type Action, type Category, type Deck, type Entry } from "../deck.js";
 import { RequestError, isObject } from "./errors.js";
 import type { Mac } from "./mac.js";
+import type { WeatherRegion } from "../weather.js";
+import { readWeatherRegion } from "./weather.js";
+
+async function saveSettings(file: string, value: unknown) {
+  await mkdir(dirname(file), { mode: 0o700, recursive: true });
+  const temp = file + "." + randomUUID() + ".tmp";
+  try {
+    await writeFile(temp, JSON.stringify(value, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    await rename(temp, file);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function openWeatherStore(file: string) {
+  let region: WeatherRegion | null = null;
+  try {
+    const value: unknown = JSON.parse(await readFile(file, "utf8"));
+    if (value !== null) {
+      const saved = readWeatherRegion(value);
+      if (!saved) throw new Error("Invalid weather region");
+      region = saved;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new Error("날씨 설정을 읽을 수 없습니다. 기존 파일을 보존했습니다. " + file);
+    }
+  }
+
+  let queue: Promise<unknown> = Promise.resolve();
+  function change(body: unknown) {
+    const value = isObject(body) ? body.region : undefined;
+    const next = value === null ? null : readWeatherRegion(value);
+    if (next === undefined) throw new RequestError(400, "검색 결과에서 대체 지역을 선택하세요.");
+    const job = queue.then(async () => {
+      await saveSettings(file, next);
+      region = next;
+      return next;
+    });
+    queue = job.catch(() => undefined);
+    return job;
+  }
+
+  return { get: () => region, change };
+}
 
 function nameOf(value: unknown): string {
   if (typeof value !== "string" || !value.trim() || value.trim().length > maxNameLength) {
@@ -104,15 +150,7 @@ export async function openStore(file: string, mac: Mac) {
         throw new RequestError(400, "알 수 없는 변경 요청입니다.");
       }
       next.revision += 1;
-      await mkdir(dirname(file), { mode: 0o700, recursive: true });
-      const temp = file + "." + randomUUID() + ".tmp";
-      try {
-        await writeFile(temp, JSON.stringify(next, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-        await rename(temp, file);
-      } catch (error) {
-        await rm(temp, { force: true }).catch(() => undefined);
-        throw error;
-      }
+      await saveSettings(file, next);
       deck = next;
       return deck;
     });

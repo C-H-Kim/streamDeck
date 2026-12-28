@@ -27,7 +27,17 @@
         <aside class="status-column" aria-label="Mac 상태">
           <section class="panel time-panel" aria-labelledby="time-heading">
             <div><h2 id="time-heading">현재 시각</h2><time id="clock" class="clock-value">--:--</time><time id="clock-date" class="muted"></time></div>
-            <div><h2>날씨</h2><p class="weather-value" aria-label="연동 예정">—°</p><p class="muted">Mac 위치 연동 예정</p></div>
+            <div class="weather-panel">
+              <h2>날씨</h2>
+              <div role="status">
+                <p id="weather-value" class="weather-value" hidden></p>
+                <p id="weather-status" class="muted">Mac 연결 확인 중</p>
+                <p id="weather-location" class="muted" hidden></p>
+                <p id="weather-location-note" class="muted" hidden></p>
+              </div>
+              <a id="weather-credit" class="muted" href="https://www.data.go.kr/data/15084084/openapi.do" target="_blank" rel="noopener noreferrer" hidden>기상청</a>
+              <button id="weather-settings" type="button" aria-haspopup="dialog" disabled>지역 설정</button>
+            </div>
           </section>
           <section class="panel system-panel" aria-labelledby="system-heading">
             <div class="panel-heading"><h2 id="system-heading">시스템 모니터</h2><span class="pending">연동 예정</span></div>

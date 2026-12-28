@@ -2,9 +2,12 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
+import { dirname, join } from "node:path";
+import type { Weather, WeatherRegion } from "../weather.js";
 import { RequestError, isObject } from "./errors.js";
 import type { Mac } from "./mac.js";
-import { openStore } from "./store.js";
+import { openStore, openWeatherStore } from "./store.js";
+import { createRegionSearch, createWeather } from "./weather.js";
 
 const maxBody = 128 * 1024;
 const cookieName = "stream_deck_session";
@@ -55,9 +58,15 @@ function equal(a: unknown, b: string): boolean {
   return value.length === expected.length && timingSafeEqual(value, expected);
 }
 
-export async function createDeckServer(options: { mac: Mac; dataFile: string; pairingCode: string }) {
-  const { mac, dataFile, pairingCode } = options;
-  const store = await openStore(dataFile, mac);
+export async function createDeckServer(options: {
+  mac: Mac; dataFile: string; pairingCode: string;
+  weather?: (region: WeatherRegion | null) => Promise<Weather>;
+  searchRegions?: (query: unknown) => Promise<WeatherRegion[]>;
+}) {
+  const { mac, dataFile, pairingCode, weather = createWeather() } = options;
+  const directory = dirname(dataFile);
+  const searchRegions = options.searchRegions ?? createRegionSearch(join(directory, "kma-regions.json"));
+  const [store, weatherStore] = await Promise.all([openStore(dataFile, mac), openWeatherStore(join(directory, "weather.json"))]);
   const token = randomBytes(32).toString("hex");
   let failures: number[] = [];
   let running = false;
@@ -130,6 +139,16 @@ export async function createDeckServer(options: { mac: Mac; dataFile: string; pa
     }
     if (path === "/api/deck" && req.method === "GET") {
       response(res, 200, store.get());
+    } else if (path === "/api/weather" && req.method === "GET") {
+      response(res, 200, await weather(weatherStore.get()));
+    } else if (path === "/api/weather/region" && req.method === "GET") {
+      response(res, 200, { name: weatherStore.get()?.name ?? null });
+    } else if (path === "/api/weather/region" && req.method === "POST") {
+      const region = await weatherStore.change(await bodyOf(req));
+      response(res, 200, { name: region?.name ?? null });
+    } else if (path === "/api/weather/search" && req.method === "POST") {
+      const body = await bodyOf(req);
+      response(res, 200, { regions: await searchRegions(isObject(body) ? body.query : undefined) });
     } else if (path === "/api/deck" && req.method === "POST") {
       response(res, 200, await store.change(await bodyOf(req)));
     } else if (path === "/api/choices" && req.method === "GET") {

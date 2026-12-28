@@ -1,4 +1,5 @@
 import { maxNameLength, type Action, type ActionKind, type Category, type Change, type Choices, type Choice, type Deck, type Entry } from "../deck.js";
+import type { Weather, WeatherRegion } from "../weather.js";
 
 class ApiError extends Error {
   constructor(public readonly status: number, message: string) {
@@ -6,12 +7,12 @@ class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, payload?: object): Promise<T> {
+async function request<T>(path: string, payload?: object, signal?: AbortSignal): Promise<T> {
   let result: Response;
   try {
     result = await fetch(path, payload ? {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-    } : {});
+    } : { signal });
   } catch {
     throw new ApiError(0, "Mac 서버에 연결할 수 없습니다.");
   }
@@ -50,6 +51,12 @@ const connection = byId<HTMLButtonElement>("connection");
 const connectionLabel = byId("connection-label");
 const clock = byId<HTMLTimeElement>("clock");
 const clockDate = byId<HTMLTimeElement>("clock-date");
+const weatherValue = byId("weather-value");
+const weatherStatus = byId("weather-status");
+const weatherLocation = byId("weather-location");
+const weatherLocationNote = byId("weather-location-note");
+const weatherCredit = byId("weather-credit");
+const weatherSettings = byId<HTMLButtonElement>("weather-settings");
 const deckCount = byId("deck-count");
 const deckNote = byId("deck-note");
 const categories = byId("categories");
@@ -68,8 +75,10 @@ let connected = false;
 let running = false;
 let updating = false;
 let refreshing = false;
-let sheetKind: "pair" | "category" | "picker" | "edit" | undefined;
+let sheetKind: "pair" | "category" | "picker" | "edit" | "weather" | undefined;
 let noticeTimer = 0;
+let weatherRequest: AbortController | undefined;
+let nextWeatherAt = 0;
 
 const timeFormat = new Intl.DateTimeFormat("ko-KR", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const dateFormat = new Intl.DateTimeFormat("ko-KR", { month: "long", day: "numeric", weekday: "long" });
@@ -88,6 +97,54 @@ function updateClock() {
   }
 }
 
+const weatherLabels: Record<number, string> = {
+  0: "강수 없음", 1: "비", 2: "비·눈", 3: "눈", 5: "빗방울", 6: "빗방울·눈날림", 7: "눈날림",
+};
+
+function setWeatherText(node: HTMLElement, value: string) {
+  if (node.textContent !== value) node.textContent = value;
+  node.hidden = !value;
+}
+
+function showWeather(message: string, data?: Weather) {
+  const ready = data?.status === "ready";
+  const keyRequired = data?.status === "keyRequired";
+  const location = data && "location" in data ? data.location : undefined;
+  const reason = data?.status === "regionRequired" ? data.reason : location?.source === "fallback" ? location.reason : undefined;
+  setWeatherText(weatherValue, ready ? `${Math.round(data.temperature)}°C` : "");
+  setWeatherText(weatherStatus, ready ? (data.code === null ? "강수 상태 미상" : weatherLabels[data.code] ?? "강수 상태 미상")
+    : keyRequired ? (data.reason === "invalid" ? "기상청 인증키를 확인해 주세요" : "기상청 인증키 설정 필요")
+      : data?.status === "regionRequired" ? "대체 지역을 설정해 주세요" : message);
+  setWeatherText(weatherLocation, location?.source === "fallback" ? "대체 지역" : location ? "Mac 현재 위치" : "");
+  setWeatherText(weatherLocationNote, keyRequired ? "Mac에서 키를 등록하고 서버를 다시 실행하세요."
+    : reason === "permission" ? "Mac 위치 권한 확인 필요" : reason ? "Mac 위치 확인 불가" : "");
+  weatherCredit.hidden = !ready;
+}
+
+async function refreshWeather() {
+  if (!connected || weatherRequest || Date.now() < nextWeatherAt) return;
+  const controller = new AbortController();
+  weatherRequest = controller;
+  if (!nextWeatherAt) showWeather("날씨를 불러오는 중");
+  try {
+    const data = await request<Weather>("/api/weather", undefined, controller.signal);
+    if (!controller.signal.aborted) showWeather("날씨 조회 실패", data);
+  } catch {
+    if (!controller.signal.aborted) showWeather("날씨 조회 실패");
+  } finally {
+    if (weatherRequest === controller) {
+      weatherRequest = undefined;
+      nextWeatherAt = Date.now() + 60_000;
+    }
+  }
+}
+
+function resetWeatherRequest() {
+  weatherRequest?.abort();
+  weatherRequest = undefined;
+  nextWeatherAt = 0;
+}
+
 function showNotice(text: string, error = false) {
   notice.textContent = text;
   notice.dataset.error = String(error);
@@ -100,6 +157,11 @@ function setConnection(status: "connected" | "disconnected", label: string) {
   connected = status === "connected";
   connection.dataset.status = status;
   connectionLabel.textContent = label;
+  weatherSettings.disabled = !connected;
+  if (!connected) {
+    resetWeatherRequest();
+    showWeather(label);
+  }
 }
 
 function selected(): Category | undefined {
@@ -184,6 +246,7 @@ async function refresh() {
     const wasConnected = connected;
     setConnection("connected", "로컬 연결됨");
     if (!wasConnected || next.revision !== deck?.revision) accept(next);
+    void refreshWeather();
   } catch (error) {
     if (error instanceof ApiError && error.status === 401) {
       deck = undefined;
@@ -283,6 +346,64 @@ function openPair() {
     closeDialog();
     await refresh();
   });
+}
+
+async function openWeatherSettings() {
+  if (!connected || updating) return;
+  openSheet("weather", "날씨 대체 지역");
+  const current = el("p", "muted weather-region-name", "현재 설정을 불러오는 중입니다.");
+  const input = el("input");
+  input.type = "search";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.minLength = 2;
+  input.maxLength = 80;
+  input.required = true;
+  const results = el("div", "items");
+  results.setAttribute("aria-live", "polite");
+  const remove = button("지역 삭제", () => {
+    void submit(remove, () => saveRegion(null));
+  }, "destructive");
+  remove.hidden = true;
+
+  async function saveRegion(region: WeatherRegion | null) {
+    await request("/api/weather/region", { region });
+    closeDialog();
+    weatherSettings.focus();
+    resetWeatherRequest();
+    void refreshWeather();
+    showNotice(region ? "대체 지역을 저장했습니다." : "대체 지역을 삭제했습니다.");
+  }
+
+  sheetContent.append(current, el("p", "muted", "시·군·구 또는 읍·면·동을 검색하세요. 지역명이 같으면 상위 행정구역도 입력하세요."));
+  formWith(input, "지역명", "검색", async query => {
+    results.replaceChildren(el("p", "muted", "지역을 검색하는 중입니다."));
+    try {
+      const { regions } = await request<{ regions: WeatherRegion[] }>("/api/weather/search", { query });
+      results.replaceChildren(...regions.map(region => {
+        const row = el("div", "item");
+        const select = button("저장", () => { void submit(select, () => saveRegion(region)); });
+        select.setAttribute("aria-label", region.name + " 저장");
+        row.append(el("strong", "weather-region-name", region.name), select);
+        return row;
+      }));
+      if (!regions.length) results.append(el("p", "muted", "검색 결과가 없습니다. 행정동 이름이나 상위 행정구역으로 다시 검색해 보세요."));
+    } catch (error) {
+      results.replaceChildren();
+      throw error;
+    }
+  });
+  const actions = el("div", "sheet-actions");
+  actions.append(remove);
+  sheetContent.append(results, actions);
+  try {
+    const { name } = await request<{ name: string | null }>("/api/weather/region");
+    if (!current.isConnected) return;
+    current.textContent = name ? "현재 대체 지역 · " + name : "등록한 대체 지역이 없습니다.";
+    remove.hidden = !name;
+  } catch (error) {
+    if (current.isConnected) current.textContent = errorText(error);
+  }
 }
 
 async function saveChange(revision: number, change: Change, preferred?: (next: Deck) => string | undefined) {
@@ -458,6 +579,7 @@ function openEdit() {
 }
 
 connection.addEventListener("click", () => { void refresh(); });
+weatherSettings.addEventListener("click", () => { void openWeatherSettings(); });
 addCategory.addEventListener("click", openCategory);
 editDeck.addEventListener("click", openEdit);
 closeSheet.addEventListener("click", closeDialog);

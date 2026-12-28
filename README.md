@@ -27,6 +27,7 @@ iPad Safari에서 Mac 서버 주소를 연 뒤 **공유 → 홈 화면에 추가
 | `STREAM_DECK_PORT` | 사용할 포트 지정 |
 | `STREAM_DECK_HOST` | Mac의 Wi-Fi·유선 연결 IPv4 주소를 지정하거나, `127.0.0.1`로 Mac에서만 접속 |
 | `STREAM_DECK_DATA_DIR` | 설정 디렉토리 지정. 기본값은 `~/Library/Application Support/Stream Deck` |
+| `STREAM_DECK_KMA_API_KEY` | 선택 사항. 발급받은 Decoding 인증키를 설정하면 macOS 키체인보다 우선 사용 |
 
 ## Mac에서 실행되는 동작
 
@@ -34,7 +35,29 @@ iPad Safari에서 Mac 서버 주소를 연 뒤 **공유 → 홈 화면에 추가
 - 전체 캡처와 영역 캡처는 `~/Pictures/Stream Deck Captures`에 저장합니다. 전체 캡처는 외부 모니터를 포함해 활성 화면마다 PNG를 하나씩 저장합니다. 영역은 Mac에서 지정합니다.
 - 캡처나 화면 잠금이 실패하면 Mac 시스템 설정에서 서버를 실행한 앱의 화면 기록, 자동화 또는 손쉬운 사용 권한을 확인하세요.
 
-시계·날씨, 시스템 모니터, 미디어, 포토 프레임 영역에는 연동 예정 상태를 표시합니다.
+## 시간·날씨
+
+시계와 날짜는 대시보드를 연 기기 기준입니다. 날씨는 기상청 단기예보 조회서비스의 초단기실황에서 현재 기온과 강수 형태를 읽습니다. [공공데이터포털 기상청 API](https://www.data.go.kr/data/15084084/openapi.do)
+
+1. 공공데이터포털에서 **기상청_단기예보 조회서비스** 활용 신청을 하고, 발급된 일반 인증키의 **Decoding** 값을 준비합니다.
+2. Mac 터미널에서 아래 명령을 실행합니다. 키 입력 프롬프트가 나오면 붙여넣고 Return을 누르세요. 키체인에 등록된 값은 Mac 서버가 시작할 때 읽습니다.
+
+   ```sh
+   security add-generic-password -U -a "$(id -un)" -s stream-deck-kma-api-key -w
+   ```
+
+3. 프로젝트 폴더에서 지역 목록을 설치한 뒤 서버를 다시 실행합니다.
+
+   ```sh
+   npm run weather:regions
+   npm start
+   ```
+
+**날씨 → 지역 설정**에서 시·군·구나 읍·면·동 이름을 검색하세요. 행정구역 검색은 Mac에 내려받은 공식 지역 목록을 사용합니다. 설치 명령에 기상청의 새 격자표 파일을 직접 넘겨 갱신할 수도 있습니다. 키체인은 Mac 사용자별로 관리되며, 공개 저장소를 내려받은 각 사용자는 자신의 인증키를 등록합니다. [기상청 동네예보 지점 좌표](https://data.kma.go.kr/community/board/detailBoard.do?bbrdNo=70342&bbrdTypeNo=4&pgmNo=92)
+
+Mac의 현재 위치를 얻으면 해당 예보 격자를 우선 사용하고, 위치를 얻지 못하면 설정한 대체 지역을 사용합니다. 위치 권한이 거부되었거나 위치 서비스가 꺼져 있으면 **시스템 설정 → 개인정보 보호 및 보안 → 위치 서비스**를 열어 **Stream Deck Location**을 확인하세요. 권한 변경 뒤 대시보드 반영까지 최대 약 1분이 걸릴 수 있습니다. [Apple의 Mac 위치 서비스 설정](https://support.apple.com/ko-kr/guide/mac-help/mchl211c911f/mac)
+
+시스템 모니터, 미디어, 포토 프레임 영역에는 연동 예정 상태를 표시합니다.
 
 ## 검증
 

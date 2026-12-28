@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import { createDeckServer } from "../dist/server/http.js";
 import { createMac } from "../dist/server/mac.js";
+import { createWeather } from "../dist/server/weather.js";
+import { fetchObservation, forecastGrid } from "../dist/server/kma.js";
 
 const origin = "http://127.0.0.1:4180";
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jD5sAAAAASUVORK5CYII=", "base64");
@@ -34,7 +36,7 @@ function request(server, pathname, { payload, cookie, host = "127.0.0.1:4180", f
   });
 }
 
-async function fixture(t, macOverrides = {}) {
+async function fixture(t, macOverrides = {}, { weather, searchRegions } = {}) {
   const home = await mkdtemp(join(tmpdir(), "stream-deck-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const dataFile = join(home, "data", "deck.json");
@@ -51,7 +53,7 @@ async function fixture(t, macOverrides = {}) {
     ...macOverrides,
   };
   async function start() {
-    const server = await createDeckServer({ mac, dataFile, pairingCode });
+    const server = await createDeckServer({ mac, dataFile, pairingCode, weather, searchRegions });
     server.address = () => ({ port: 4180, address: "127.0.0.1", family: "IPv4" });
     return server;
   }
@@ -89,6 +91,145 @@ test("the web entry point serves and Mac actions require pairing and the dashboa
   assert.deepEqual(opened, []);
   assert.equal((await request(server, "/api/run", { payload, cookie })).status, 200);
   assert.deepEqual(opened, [{ kind: "app", target: "/Applications/Safari.app" }]);
+});
+
+function kmaResponse(temperature = 4.8, precipitation = 0) {
+  return Response.json({ response: { header: { resultCode: "00" }, body: { items: { item: [
+    { category: "T1H", obsrValue: String(temperature) },
+    { category: "PTY", obsrValue: String(precipitation) },
+  ] } } } });
+}
+
+test("weather requires a key and pairing before location and shares a cached KMA lookup", async t => {
+  let locationCalls = 0;
+  const queries = [];
+  const locate = async () => {
+    locationCalls++;
+    return { status: "ready", latitude: 37.563569, longitude: 126.980008 };
+  };
+  const fetchWeather = async (url, options) => {
+    queries.push({ url, options });
+    return kmaResponse();
+  };
+  assert.deepEqual(await createWeather({ locate, fetchWeather })(null), { status: "keyRequired", reason: "missing" });
+  const weather = createWeather({ apiKey: "fixture+key=", locate, fetchWeather });
+  const { server, pair } = await fixture(t, {}, { weather });
+  const path = "/api/weather";
+  assert.equal((await request(server, path)).status, 401);
+  assert.equal(locationCalls, 0);
+  const cookie = await pair();
+  const results = await Promise.all([request(server, path, { cookie }), request(server, path, { cookie })]);
+  for (const result of results) {
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.data, { status: "ready", location: { source: "mac" }, temperature: 4.8, code: 0 });
+  }
+  assert.deepEqual((await request(server, path, { cookie })).data, results[0].data);
+  assert.equal(locationCalls, 1);
+  assert.equal(queries.length, 1);
+  const [{ url, options }] = queries;
+  assert.equal(url.origin, "https://apis.data.go.kr");
+  assert.match(url.pathname, /getUltraSrtNcst$/);
+  assert.equal(url.searchParams.get("nx"), "60");
+  assert.equal(url.searchParams.get("ny"), "127");
+  assert.equal(url.searchParams.get("serviceKey"), "fixture+key=");
+  assert.equal(options.redirect, "error");
+});
+
+test("a configured region handles location failures and recovers to the Mac location", async () => {
+  let now = 0;
+  let locationCalls = 0;
+  const coordinates = [];
+  const weather = createWeather({
+    apiKey: "test", now: () => now,
+    locate: async () => {
+      locationCalls++;
+      if (locationCalls === 1) return { status: "permission" };
+      if (locationCalls === 2) throw new Error("Location helper timed out");
+      return { status: "ready", latitude: 37.563569, longitude: 126.980008 };
+    },
+    fetchWeather: async url => {
+      coordinates.push([url.searchParams.get("nx"), url.searchParams.get("ny")]);
+      if (coordinates.length === 2) return Response.json({ error: true });
+      return kmaResponse(3.2);
+    },
+  });
+
+  const region = { name: "Test City", latitude: 37.5, longitude: 127, nx: 61, ny: 128 };
+  const other = { ...region, nx: 65 };
+  const fallbackLocation = { source: "fallback", reason: "permission" };
+  assert.deepEqual(await weather(null), { status: "regionRequired", reason: "permission" });
+  assert.deepEqual(await weather(region), { status: "ready", location: fallbackLocation, temperature: 3.2, code: 0 });
+  now += 60_000;
+  assert.deepEqual(await weather(other), { status: "weatherUnavailable", location: { ...fallbackLocation, reason: "unavailable" } });
+  now += 60_000;
+  assert.deepEqual(await weather(other), { status: "ready", location: { source: "mac" }, temperature: 3.2, code: 0 });
+  assert.equal(locationCalls, 3);
+  assert.deepEqual(coordinates, [["61", "128"], ["65", "128"], ["60", "127"]]);
+});
+
+test("KMA uses the previous available hour at midnight and handles API authentication failures", async () => {
+  const observed = [];
+  const result = await fetchObservation({ nx: 60, ny: 127 }, "test", Date.parse("2026-12-28T15:15:00Z"), async url => {
+    observed.push([url.searchParams.get("base_date"), url.searchParams.get("base_time")]);
+    if (observed.length === 1) return Response.json({ response: { header: { resultCode: "03" } } });
+    return kmaResponse(-2.4, 3);
+  });
+  assert.deepEqual(observed, [["20261228", "2300"], ["20261228", "2200"]]);
+  assert.deepEqual(result, { status: "ready", temperature: -2.4, code: 3 });
+  const weather = createWeather({
+    apiKey: "test", locate: async () => ({ status: "ready", latitude: 37.563569, longitude: 126.980008 }),
+    fetchWeather: async () => new Response("<returnReasonCode>30</returnReasonCode>"),
+  });
+  assert.deepEqual(await weather(null), { status: "keyRequired", reason: "invalid" });
+  assert.deepEqual(forecastGrid({ latitude: 37.563569, longitude: 126.980008 }), { nx: 60, ny: 127 });
+  assert.equal(forecastGrid({ latitude: 40.71, longitude: -74.01 }), undefined);
+});
+
+test("region settings require pairing, find Korean administrative names, persist privately and clear", async t => {
+  const first = { name: "서울특별시 종로구 사직동", latitude: 37.57, longitude: 126.97, nx: 60, ny: 127 };
+  const second = { name: "부산광역시 동래구 사직제1동", latitude: 35.2, longitude: 129.06, nx: 98, ny: 77 };
+  const weather = createWeather({
+    apiKey: "test", locate: async () => ({ status: "permission" }),
+    fetchWeather: async url => kmaResponse(Number(url.searchParams.get("nx")) / 10),
+  });
+  const { server, pair, dataFile, start } = await fixture(t, {}, { weather });
+  const settingsPath = "/api/weather/region";
+  const searchPath = "/api/weather/search";
+  assert.equal((await request(server, settingsPath)).status, 401);
+  assert.equal((await request(server, settingsPath, { payload: { region: first } })).status, 401);
+  assert.equal((await request(server, searchPath, { payload: { query: "사직동" } })).status, 401);
+  const cookie = await pair();
+  const settings = payload => request(server, settingsPath, { cookie, payload });
+  const search = query => request(server, searchPath, { cookie, payload: { query } });
+  assert.equal((await request(server, settingsPath, { cookie, payload: { region: first }, from: "https://another.local" })).status, 403);
+  assert.deepEqual((await settings()).data, { name: null });
+  assert.equal((await search("사직동")).status, 503);
+  const directory = dirname(dataFile);
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "kma-regions.json"), JSON.stringify([first, second]));
+  assert.equal((await search("x")).status, 400);
+  assert.deepEqual((await search("서울 종로구 사직동")).data, { regions: [first] });
+  assert.deepEqual((await search("서울종로구사직동")).data, { regions: [first] });
+  assert.deepEqual((await search("부산 동래구 사직제1동")).data, { regions: [second] });
+  assert.deepEqual((await search("일치하지않는 지역")).data, { regions: [] });
+
+  assert.equal((await settings({ region: { ...first, latitude: 100 } })).status, 400);
+  assert.deepEqual((await settings({ region: first })).data, { name: first.name });
+  const file = join(directory, "weather.json");
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), first);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const show = () => request(server, "/api/weather", { cookie });
+  assert.deepEqual((await show()).data, { status: "ready", location: { source: "fallback", reason: "permission" }, temperature: 6, code: 0 });
+  assert.deepEqual((await settings({ region: second })).data, { name: second.name });
+  assert.equal((await show()).data.temperature, 9.8);
+
+  const restarted = await start();
+  const newCookie = await pair(restarted);
+  assert.deepEqual((await request(restarted, settingsPath, { cookie: newCookie })).data, { name: second.name });
+  assert.equal((await request(restarted, "/api/weather", { cookie: newCookie })).data.temperature, 9.8);
+  assert.deepEqual((await request(restarted, settingsPath, { cookie: newCookie, payload: { region: null } })).data, { name: null });
+  assert.deepEqual((await request(restarted, "/api/weather", { cookie: newCookie })).data, { status: "regionRequired", reason: "permission" });
+  assert.equal(JSON.parse(await readFile(file, "utf8")), null);
 });
 
 test("concurrent saves reject stale revisions and a new server reloads the edited deck", async t => {
