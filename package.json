@@ -7,7 +7,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc --project tsconfig.json",
+    "build": "tsc --project tsconfig.json && sh native/build-location.sh",
     "check": "tsc --project tsconfig.json --noEmit",
     "start": "node dist/server/main.js",
     "test": "npm run build && node --test test/*.test.mjs"

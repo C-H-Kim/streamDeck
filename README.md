@@ -4,7 +4,7 @@
 
 ## 실행
 
-Mac에서 Node.js 20 이상을 사용합니다. 프로젝트 루트에서 다음 명령을 실행하세요.
+Mac에서 Node.js 20 이상과 Xcode Command Line Tools를 사용합니다. Command Line Tools가 없으면 `xcode-select --install`로 설치하세요. 프로젝트 루트에서 다음 명령을 실행하세요.
 
 ```sh
 npm ci
